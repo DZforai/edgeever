@@ -35,6 +35,7 @@ import {
   ClipboardType,
   Lock,
   LockOpen,
+  Plug,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { EditorTableContextMenu } from "@/components/EditorTableContextMenu";
@@ -112,6 +113,8 @@ const ShareNoteImageDialog = lazy(() => import("./dialogs/ShareNoteImageDialog")
 const RevisionHistoryDialog = lazy(() => import("./dialogs/RevisionHistoryDialog").then((module) => ({ default: module.RevisionHistoryDialog })));
 
 const ShareMemoDialog = lazy(() => import("./dialogs/ShareMemoDialog").then((module) => ({ default: module.ShareMemoDialog })));
+const ConnectorPushDialog = lazy(() => import("./ConnectorPushDialog").then((module) => ({ default: module.ConnectorPushDialog })));
+import { ConnectorProviderIcon } from "./settings/ConnectorProviderIcon";
 
 const MarkdownSourceEditor = lazy(() =>
   import("./editor/MarkdownSourceEditor").then((module) => ({
@@ -3316,6 +3319,7 @@ const RichEditorPane = ({
         setSaveConflictInfo(null);
         setSaveState(queued ? "queued" : "saved");
         if (!queued) {
+          void queryClient.invalidateQueries({ queryKey: ["memo-connector-links", savedMemo.id] });
           window.setTimeout(() => setSaveState("idle"), 1400);
         }
         return;
@@ -3469,9 +3473,28 @@ const RichEditorPane = ({
     return () => onRegisterPendingSave(null);
   }, [onRegisterPendingSave]);
 
+  const [connectorPushOpen, setConnectorPushOpen] = useState(false);
+  const memoConnectorLinksQuery = useQuery({
+    queryKey: ["memo-connector-links", memo?.id],
+    queryFn: () => api.listMemoConnectorLinks(memo!.id),
+    enabled: Boolean(memo?.id && !isLocalMemoId(memo.id) && !readOnly),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const memoConnectorLinks = memoConnectorLinksQuery.data?.links ?? [];
+  const primaryConnectorLink = useMemo(
+    () => memoConnectorLinks.find((link) => link.syncState === "conflict" || link.syncState === "error")
+      ?? memoConnectorLinks.find((link) => link.hasLocalChanges)
+      ?? memoConnectorLinks[0]
+      ?? null,
+    [memoConnectorLinks],
+  );
+  const connectorHasConflict = memoConnectorLinks.some((link) => link.syncState === "conflict" || link.syncState === "error");
+  const connectorHasLocalChanges = hasUnsavedChanges || memoConnectorLinks.some((link) => link.hasLocalChanges);
   const editorShortcutBlocked = Boolean(
     historyOpen ||
       shareOpen ||
+      connectorPushOpen ||
       mobileNotebookSheetOpen ||
       noteLinkPickerOpen ||
       externalLinkDialogOpen ||
@@ -4623,6 +4646,53 @@ const RichEditorPane = ({
                 <Type className="h-4 w-4" />
               </Button>
             )}
+            {!readOnly && primaryConnectorLink ? (
+              <IconTooltip
+                side="bottom"
+                label={
+                  connectorHasConflict
+                    ? t("connectors.pushDialog.headerConflictTooltip")
+                    : connectorHasLocalChanges
+                      ? t("connectors.pushDialog.headerDirtyTooltip")
+                      : t("connectors.pushDialog.headerSyncedTooltip")
+                }
+              >
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className={cn(
+                    "relative h-8 gap-1.5 rounded-md border border-slate-200/80 bg-slate-50/70 px-2 text-xs font-medium text-slate-700 hover:border-slate-300 hover:bg-slate-100 hover:text-slate-950",
+                    connectorHasConflict && "border-rose-200 bg-rose-50/80 text-rose-700 hover:border-rose-300 hover:bg-rose-100 hover:text-rose-800",
+                  )}
+                  aria-label={t("connectors.pushMenuAction")}
+                  onClick={() => setConnectorPushOpen(true)}
+                >
+                  <span className="relative inline-flex shrink-0 items-center">
+                    <ConnectorProviderIcon providerId={primaryConnectorLink.providerId} className="size-3.5" />
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-white",
+                        connectorHasConflict
+                          ? "bg-rose-500"
+                          : connectorHasLocalChanges
+                            ? "bg-amber-500"
+                            : "bg-emerald-500",
+                      )}
+                    />
+                  </span>
+                  <span className="hidden max-w-[6.5rem] truncate md:inline">
+                    {primaryConnectorLink.connectorName || primaryConnectorLink.providerId}
+                  </span>
+                  {memoConnectorLinks.length > 1 ? (
+                    <span className="rounded bg-slate-200/80 px-1 text-[10px] font-semibold text-slate-700">
+                      +{memoConnectorLinks.length - 1}
+                    </span>
+                  ) : null}
+                </Button>
+              </IconTooltip>
+            ) : null}
             <MemoEditorHeaderActions
               moreButtonClassName={cn(!mobileEditingActive && !readOnly && "hidden sm:inline-flex")}
               moreMenuClassName="w-56 rounded-md"
@@ -4698,6 +4768,16 @@ const RichEditorPane = ({
                       {t("editor.versionHistory")}
                     </DropdownMenuItem>
                   </>
+                )}
+                {!readOnly && (
+                  <DropdownMenuItem
+                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                    disabled={isLocalMemoId(memo.id)}
+                    onClick={() => setConnectorPushOpen(true)}
+                  >
+                    <Plug className="h-4 w-4 text-slate-500" />
+                    {t("connectors.pushMenuAction")}
+                  </DropdownMenuItem>
                 )}
                 {!readOnly && (
                   <DropdownMenuItem
@@ -5293,6 +5373,21 @@ const RichEditorPane = ({
       {shareOpen && (
         <Suspense fallback={<DeferredToolLoading />}>
           <ShareMemoDialog memoId={memo.id} open={shareOpen} onOpenChange={setShareOpen} />
+        </Suspense>
+      )}
+      {connectorPushOpen && (
+        <Suspense fallback={<DeferredToolLoading />}>
+          <ConnectorPushDialog
+            open={connectorPushOpen}
+            onOpenChange={setConnectorPushOpen}
+            memoId={memo.id}
+            title={title || memo.title || "Untitled"}
+            markdown={memo.contentMarkdown}
+            tags={memo.tags}
+            onMemoUpdated={() => {
+              void onRestored(memo.id);
+            }}
+          />
         </Suspense>
       )}
 
